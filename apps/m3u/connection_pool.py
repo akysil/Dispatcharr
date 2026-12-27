@@ -265,7 +265,9 @@ def profile_available_for_channel_switch(
     return pool_has_capacity_for_profile(profile, redis_client)
 
 
-def switch_profile_slot(old_profile_id, new_profile, stream_id, redis_client) -> bool:
+def switch_profile_slot(
+    old_profile_id, new_profile, assignment, redis_client, metadata_key
+) -> bool:
     """Transfer the stream assignment only if both destination limits allow it."""
     group = get_enforced_server_group_for_profile(new_profile)
     new_cred_key = None
@@ -275,7 +277,7 @@ def switch_profile_slot(old_profile_id, new_profile, stream_id, redis_client) ->
             return False
 
     return _release_or_transfer_slot(
-        old_profile_id, redis_client, new_profile, new_cred_key, stream_id
+        old_profile_id, redis_client, new_profile, new_cred_key, assignment, metadata_key
     )
 
 
@@ -286,7 +288,8 @@ def _remember_credential_release_key(
 
 
 def _release_or_transfer_slot(
-    profile_id: int, redis_client, new_profile=None, new_cred_key=None, stream_id=None
+    profile_id: int, redis_client, new_profile=None, new_cred_key=None, assignment=None,
+    metadata_key=None,
 ) -> bool:
     """
     Release the current slots and optionally transfer them in the same transaction.
@@ -313,10 +316,13 @@ def _release_or_transfer_slot(
                     cred_count = int(pipe.get(cred_key) or 0)
 
                 if new_profile:
-                    assignment = f"stream_profile:{stream_id}"
                     new_key = profile_connections_key(new_profile.id)
-                    pipe.watch(assignment, new_key)
-                    if int(pipe.get(assignment) or 0) != profile_id:
+                    pipe.watch(metadata_key or assignment, new_key)
+                    current = (
+                        pipe.hget(metadata_key, "m3u_profile")
+                        if metadata_key else pipe.get(assignment)
+                    )
+                    if int(current or 0) != profile_id:
                         return False
                     if not profile_has_capacity_for_selection(new_profile, pipe):
                         return False
@@ -335,7 +341,10 @@ def _release_or_transfer_slot(
                     pipe.decr(profile_key)
                 if new_profile:
                     pipe.incr(new_key)
-                    pipe.set(assignment, new_profile.id)
+                    if assignment:
+                        pipe.set(assignment, new_profile.id)
+                    if metadata_key:
+                        pipe.hset(metadata_key, "m3u_profile", new_profile.id)
                     if new_cred_key:
                         if new_cred_key != cred_key:
                             pipe.incr(new_cred_key)
@@ -346,8 +355,7 @@ def _release_or_transfer_slot(
                 continue
 
     logger.warning(
-        "Gave up releasing connection slots for profile %s after %d conflicting "
-        "updates; its counters may be stale",
+        "Gave up updating connection slots for profile %s after %d conflicts",
         profile_id,
         RELEASE_MAX_ATTEMPTS,
     )
