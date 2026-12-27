@@ -317,7 +317,8 @@ class ProxyServer:
                                                 )
 
                                                 if self.redis_client:
-                                                    self.redis_client.setex(status_key, 60, "failed")
+                                                    status = "unavailable" if success is None else "failed"
+                                                    self.redis_client.setex(status_key, 60, status)
                                     elif event_type == EventType.CHANNEL_STOP:
                                         requester_worker_id = data.get("requester_worker_id")
                                         logger.info(

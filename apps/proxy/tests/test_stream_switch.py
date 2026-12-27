@@ -107,6 +107,56 @@ class OwnerPathTests(TestCase):
         self.assertEqual(metadata[ChannelMetadataField.STREAM_NAME], "Alt Feed")
         self.assertEqual(metadata[ChannelMetadataField.STREAM_SWITCH_REASON], "manual")
 
+    def test_last_slot_taken_after_selection_keeps_current_stream(self):
+        from apps.channels.models import Channel, Stream
+        from apps.m3u.connection_pool import reserve_profile_slot
+        from apps.m3u.models import M3UAccount, ServerGroup
+        from apps.m3u.tests.test_connection_pool import FakeRedis as PoolRedis
+        from apps.proxy.live_proxy.tests.test_event_stream_attribution import (
+            _make_switchable_manager,
+        )
+        from core.models import StreamProfile
+
+        channel = Channel.objects.create(
+            name="Live", channel_number=1, uuid=CHANNEL_ID,
+            stream_profile=StreamProfile.objects.create(name="Test"),
+        )
+        source = M3UAccount.objects.create(name="Source", max_streams=1)
+        current = Stream.objects.create(name="Current", m3u_account=source)
+        channel.streams.add(current)
+        manager = _make_switchable_manager(current_stream_id=current.id)
+        manager.channel_id = CHANNEL_ID
+        proxy = make_proxy_server(FakeRedis(), owner=True)
+        proxy.stream_managers[CHANNEL_ID] = manager
+        self.enterContext(patch.object(cs_module.ProxyServer, "get_instance", return_value=proxy))
+        self.enterContext(patch("apps.proxy.live_proxy.url_utils.close_old_connections"))
+        self.enterContext(patch("django.db.connection"))
+        close = self.enterContext(patch.object(manager, "_close_connection"))
+
+        for pooled in (False, True):
+            group = ServerGroup.objects.create(name="Backup") if pooled else None
+            login = dict(server_group=group, username="shared", password="pass", max_streams=1)
+            backup = M3UAccount.objects.create(name=f"Backup {pooled}", **login)
+            winner = M3UAccount.objects.create(name="Other", **login) if pooled else backup
+            target = Stream.objects.create(name="Target", url=NEW_URL, m3u_account=backup)
+            channel.streams.add(target, through_defaults={"order": 1})
+            redis = PoolRedis()
+            with self.subTest(pooled=pooled), patch(
+                "core.utils.RedisClient.get_client", return_value=redis
+            ):
+                self.assertEqual(channel.get_stream()[0], current.id)
+                info = cs_module.get_stream_info_for_switch(CHANNEL_ID, target.id)
+                self.assertNotIn("error", info)
+                self.assertTrue(reserve_profile_slot(winner.profiles.get(), redis)[0])
+                before = redis._data.copy()
+                result = ChannelService.change_stream_url(
+                    CHANNEL_ID, info["url"], info["user_agent"], target.id, info["m3u_profile_id"]
+                )
+                self.assertEqual(result["status"], "error")
+                close.assert_not_called()
+                self.assertEqual(manager.current_stream_id, current.id)
+                self.assertEqual(redis._data, before)
+
     def test_owner_same_url_is_success_and_repairs_metadata(self):
         result, redis, manager = self._run(manager_url=NEW_URL)
 

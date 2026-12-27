@@ -265,51 +265,18 @@ def profile_available_for_channel_switch(
     return pool_has_capacity_for_profile(profile, redis_client)
 
 
-def move_credential_slot_on_profile_switch(
-    old_profile, new_profile, redis_client
-) -> bool:
-    """
-    Move the shared credential counter when a stream switches profiles.
+def switch_profile_slot(old_profile_id, new_profile, stream_id, redis_client) -> bool:
+    """Transfer the stream assignment only if both destination limits allow it."""
+    group = get_enforced_server_group_for_profile(new_profile)
+    new_cred_key = None
+    if group and new_profile.max_streams:
+        new_cred_key = _credential_counter_key(new_profile, group)
+        if not new_cred_key:
+            return False
 
-    Profile counters are managed separately by Channel.update_stream_profile().
-    When both profiles hold a slot on the same credential counter, the slot stays
-    where it is and only the new profile's release key is armed, so ending the
-    stream on the new profile still frees it. Returns False when the new profile's
-    credential pool is full.
-    """
-    old_slot_key = _held_credential_slot_key(old_profile)
-    new_slot_key = _held_credential_slot_key(new_profile)
-    if old_slot_key == new_slot_key:
-        if new_slot_key:
-            _remember_credential_release_key(new_profile.id, new_slot_key, redis_client)
-        return True
-
-    _release_credential_slot_by_profile_id(old_profile.id, redis_client)
-
-    cred_reserved, cred_key = _reserve_server_group_slot_for_profile(
-        new_profile, redis_client
+    return _release_or_transfer_slot(
+        old_profile_id, redis_client, new_profile, new_cred_key, stream_id
     )
-    if not cred_reserved:
-        restore_reserved, restore_key = _reserve_server_group_slot_for_profile(
-            old_profile, redis_client
-        )
-        if restore_reserved and restore_key:
-            _remember_credential_release_key(
-                old_profile.id, restore_key, redis_client
-            )
-        return False
-
-    if cred_key:
-        _remember_credential_release_key(new_profile.id, cred_key, redis_client)
-    return True
-
-
-def _held_credential_slot_key(profile) -> Optional[str]:
-    """Credential counter key a reservation on this profile holds, or None if it holds none."""
-    group = get_enforced_server_group_for_profile(profile)
-    if not group or profile.max_streams == 0:
-        return None
-    return _credential_counter_key(profile, group)
 
 
 def _remember_credential_release_key(
@@ -318,19 +285,18 @@ def _remember_credential_release_key(
     redis_client.set(profile_credential_release_key(profile_id), cred_key)
 
 
-def _release_credential_slot_by_profile_id(
-    profile_id: int, redis_client, *, release_profile: bool = False
+def _release_or_transfer_slot(
+    profile_id: int, redis_client, new_profile=None, new_cred_key=None, stream_id=None
 ) -> bool:
     """
-    Release one credential slot for the profile, and its profile slot if requested.
+    Release the current slots and optionally transfer them in the same transaction.
 
     The stored credential key is kept until the profile's last reservation ends so
     every stream sharing the profile can still find it. Concurrent counter changes
     are retried; after RELEASE_MAX_ATTEMPTS conflicts the release is abandoned with
     a warning instead of blocking stream teardown.
 
-    Returns True when the pipeline committed (including a no-op when counters
-    were already zero). Returns False when every attempt hit WatchError.
+    Returns False on capacity refusal or repeated conflicts.
     """
     release_key = profile_credential_release_key(profile_id)
     profile_key = profile_connections_key(profile_id)
@@ -346,15 +312,34 @@ def _release_credential_slot_by_profile_id(
                     pipe.watch(cred_key)
                     cred_count = int(pipe.get(cred_key) or 0)
 
-                # Watch the reads and commit both decrements together so concurrent
-                # teardowns cannot consume the same final reservation.
+                if new_profile:
+                    assignment = f"stream_profile:{stream_id}"
+                    new_key = profile_connections_key(new_profile.id)
+                    pipe.watch(assignment, new_key)
+                    if int(pipe.get(assignment) or 0) != profile_id:
+                        return False
+                    if not profile_has_capacity_for_selection(new_profile, pipe):
+                        return False
+                    if new_cred_key and new_cred_key != cred_key:
+                        pipe.watch(new_cred_key)
+                        if int(pipe.get(new_cred_key) or 0) >= new_profile.max_streams:
+                            return False
+
                 pipe.multi()
-                if cred_key and profile_count > 0 and cred_count > 0:
+                if (cred_key and cred_key != new_cred_key
+                        and profile_count > 0 and cred_count > 0):
                     pipe.decr(cred_key)
                 if profile_count <= 1:
                     pipe.delete(release_key)
-                if release_profile and profile_count > 0:
+                if profile_count > 0:
                     pipe.decr(profile_key)
+                if new_profile:
+                    pipe.incr(new_key)
+                    pipe.set(assignment, new_profile.id)
+                    if new_cred_key:
+                        if new_cred_key != cred_key:
+                            pipe.incr(new_cred_key)
+                        _remember_credential_release_key(new_profile.id, new_cred_key, pipe)
                 pipe.execute()
                 return True
             except WatchError:
@@ -430,6 +415,4 @@ def release_profile_slot(profile_id: int, redis_client) -> bool:
     Returns True when the Redis update committed, False when concurrent
     updates exhausted the retry budget and the release was abandoned.
     """
-    return _release_credential_slot_by_profile_id(
-        profile_id, redis_client, release_profile=True
-    )
+    return _release_or_transfer_slot(profile_id, redis_client)
