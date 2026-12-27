@@ -3,6 +3,7 @@
 import json
 from unittest.mock import MagicMock, patch
 
+from django.db import connections
 from django.test import TestCase
 
 from apps.proxy.live_proxy.constants import ChannelMetadataField
@@ -129,8 +130,7 @@ class OwnerPathTests(TestCase):
         proxy = make_proxy_server(FakeRedis(), owner=True)
         proxy.stream_managers[CHANNEL_ID] = manager
         self.enterContext(patch.object(cs_module.ProxyServer, "get_instance", return_value=proxy))
-        self.enterContext(patch("apps.proxy.live_proxy.url_utils.close_old_connections"))
-        self.enterContext(patch("django.db.connection"))
+        self.enterContext(patch.object(connections["default"], "close"))
         close = self.enterContext(patch.object(manager, "_close_connection"))
 
         for pooled in (False, True):
