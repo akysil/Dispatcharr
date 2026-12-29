@@ -1179,7 +1179,7 @@ class Channel(models.Model):
         )
         profile_id = redis_getdel(redis_client, f"stream_profile:{stream_id}")
         if profile_id:
-            profile_id = int(profile_id)
+            profile_id = int(meta_profile_id or profile_id)
         elif meta_profile_id:
             profile_id = int(meta_profile_id)
             logger.debug(
@@ -1217,59 +1217,37 @@ class Channel(models.Model):
         """
         redis_client = RedisClient.get_client()
 
-        # Get current stream ID
-        stream_id_bytes = redis_client.get(f"channel_stream:{self.id}")
-        if not stream_id_bytes:
-            logger.debug("No active stream found for channel")
-            return False
-
-        stream_id = int(stream_id_bytes)
-
-        # Get current profile ID
-        current_profile_id_bytes = redis_client.get(f"stream_profile:{stream_id}")
-        if not current_profile_id_bytes:
-            logger.debug("No profile found for current stream")
-            return False
-
-        current_profile_id = int(current_profile_id_bytes)
+        stream_id = redis_client.get(f"channel_stream:{self.id}")
+        assignment = f"stream_profile:{int(stream_id)}" if stream_id else None
+        metadata_key = RedisKeys.channel_metadata(str(self.uuid))
+        # Several channels can share a stream, but each holds its own slot.
+        current_profile_id = redis_client.hget(metadata_key, ChannelMetadataField.M3U_PROFILE)
+        if not current_profile_id:
+            metadata_key = None
+            if assignment:
+                current_profile_id = redis_client.get(assignment)
+        if current_profile_id:
+            current_profile_id = int(current_profile_id)
 
         # Don't do anything if the profile is already set to the requested one
         if current_profile_id == new_profile_id:
             return True
 
-        from apps.m3u.connection_pool import (
-            move_credential_slot_on_profile_switch,
-            profile_connections_key,
-        )
+        from apps.m3u.connection_pool import switch_profile_slot
         from apps.m3u.models import M3UAccountProfile
 
-        old_profile = M3UAccountProfile.objects.select_related(
-            "m3u_account__server_group"
-        ).get(id=current_profile_id)
         new_profile = M3UAccountProfile.objects.select_related(
             "m3u_account__server_group"
         ).get(id=new_profile_id)
 
-        if not move_credential_slot_on_profile_switch(
-            old_profile, new_profile, redis_client
+        if not current_profile_id:
+            return reserve_profile_slot(new_profile, redis_client)[0]
+
+        if not switch_profile_slot(
+            current_profile_id, new_profile, assignment, redis_client, metadata_key
         ):
-            logger.warning(
-                "Shared login pool full for profile %s during stream profile switch",
-                new_profile_id,
-            )
             return False
 
-        # Profile counters always move on switch; credential totals move only when login changes.
-        old_profile_connections_key = profile_connections_key(current_profile_id)
-        new_profile_connections_key = profile_connections_key(new_profile_id)
-        old_count = int(redis_client.get(old_profile_connections_key) or 0)
-
-        pipe = redis_client.pipeline()
-        if old_count > 0:
-            pipe.decr(old_profile_connections_key)
-        pipe.set(f"stream_profile:{stream_id}", new_profile_id)
-        pipe.incr(new_profile_connections_key)
-        pipe.execute()
         logger.info(
             f"Updated stream {stream_id} profile from {current_profile_id} to {new_profile_id}"
         )
