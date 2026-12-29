@@ -2391,6 +2391,8 @@ class StreamManager:
                    previous_stream_name=None, previous_provider_name=None):
         """Update stream URL and reconnect with proper cleanup for both HTTP and transcode sessions.
 
+        Returns None when the requested profile is unavailable, False on other failures.
+
         reason (buffering_timeout, max_retries_exceeded, health_monitor or manual;
         recorded as unknown when omitted) is stored on the stream_switch system
         event. previous_stream_name and
@@ -2417,26 +2419,15 @@ class StreamManager:
 
         from django.db import connection
 
-        # Update stream profile if we're switching streams
-        if self.current_stream_id and stream_id and self.current_stream_id != stream_id:
+        if stream_id and m3u_profile_id and self.current_stream_id != stream_id:
             try:
-                # Get the channel by UUID
                 channel = Channel.objects.get(uuid=self.channel_id)
-
-                # Get stream to find its profile
-                #new_stream = Stream.objects.get(pk=stream_id)
-
-                # Use the new method to update the profile and manage connection counts
-                if m3u_profile_id:
-                    success = channel.update_stream_profile(m3u_profile_id)
-                    if success:
-                        logger.debug(f"Updated m3u profile for channel {self.channel_id} to use profile from stream {stream_id}")
-                    else:
-                        logger.warning(f"Failed to update stream profile for channel {self.channel_id}")
-
+                if not channel.update_stream_profile(m3u_profile_id):
+                    logger.warning(f"Failed to update stream profile for channel {self.channel_id}")
+                    return None
             except Exception as e:
                 logger.error(f"Error updating stream profile for channel {self.channel_id}: {e}")
-
+                return False
             finally:
                 # Always close database connection after profile update
                 try:

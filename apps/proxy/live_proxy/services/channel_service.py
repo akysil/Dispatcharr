@@ -482,6 +482,8 @@ class ChannelService:
             else:
                 # Update the stream
                 success = manager.update_url(new_url, stream_id, m3u_profile_id, reason='manual')
+                if success is None:
+                    return {'status': 'error', 'message': 'Stream profile unavailable'}
                 logger.info(f"Stream URL changed from {old_url} to {new_url}, result: {success}")
 
             if success:
@@ -539,7 +541,7 @@ class ChannelService:
                         logger.warning(f"Error polling switch status for channel {channel_id}: {e}")
                         switch_status = None
                         break
-                    if switch_status in ("switched", "failed"):
+                    if switch_status in ("switched", "failed", "unavailable"):
                         break
                     gevent.sleep(STREAM_SWITCH_POLL_INTERVAL)
 
@@ -551,6 +553,8 @@ class ChannelService:
 
                 if switch_status == "switched":
                     result['success'] = True
+                elif switch_status == "unavailable":
+                    return {'status': 'error', 'message': 'Stream profile unavailable'}
                 elif switch_status == "failed":
                     result['success'] = False
                     result['message'] = 'Owner worker failed to switch stream'
